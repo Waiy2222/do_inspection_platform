@@ -1,0 +1,25 @@
+[project]
+name = "db-inspection-platform"
+version = "0.1.0"
+description = "PostgreSQL slow-query inspection and optimization platform"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "pydantic-settings>=2.7",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "asyncpg>=0.32.0",
+]
+
+[tool.uv]
+# 这是一个应用而不是库：uv 只装依赖，不必把项目本身打成包安装
+package = false
+
+[tool.pytest.ini_options]
+# 从项目根目录导入 app.*，不靠安装项目本身
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "integration: 需要本机 PostgreSQL（且目标库已启用 pg_stat_statements）",
+]
