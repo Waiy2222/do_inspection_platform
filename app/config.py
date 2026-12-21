@@ -1,8 +1,9 @@
-"""应用配置：从 .env 读取运行环境与三个数据库 DSN。"""
+"""应用配置：从 .env 读取运行环境与三个数据库 DSN，以及全局 task 行为配置默认值。"""
 
+import copy
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,6 +30,9 @@ class Settings(BaseSettings):
     # 维护库 postgres（inspector_admin，创建/删除沙箱）
     admin_database_url: str
 
+    # 目标库 PG 的 CSV 日志目录（用于读取带参数的原始 SQL；可不配）
+    target_log_dir: str | None = None
+
     @field_validator("meta_database_url", "target_database_url", "admin_database_url")
     @classmethod
     def _require_asyncpg_url(cls, value: str) -> str:
@@ -41,3 +45,27 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """返回进程内共享的配置实例。"""
     return Settings()
+
+
+# 全局 task 行为配置默认值（design 6.7）；建 task 时整份冻结进 task.config。
+# v1 放代码默认值；以后要换文件/数据库表，只改 load_global_config()。
+# 不放 DSN、密码、日志路径等部署配置。
+DEFAULT_TASK_CONFIG: dict[str, Any] = {
+    "pass_threshold": 0.30,
+    "warmup": 3,
+    "samples": 20,
+    "max_rounds": 3,
+    "tool_call_limit_diagnosis": 8,
+    "tool_call_limit_optimize": 12,
+    "max_sandbox_changes": 3,
+    "token_budget": None,
+    "wall_clock_limit_s": None,
+    "model": None,
+    "prompt_version": None,
+    "tool_version": None,
+}
+
+
+def load_global_config() -> dict[str, Any]:
+    """返回一份独立的全局 task 配置副本。"""
+    return copy.deepcopy(DEFAULT_TASK_CONFIG)

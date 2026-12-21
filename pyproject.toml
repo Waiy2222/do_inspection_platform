@@ -9,6 +9,7 @@ dependencies = [
     "pydantic-settings>=2.7",
     "sqlalchemy[asyncio]>=2.1.9",
     "asyncpg>=0.32.0",
+    "pglast>=8.9",
 ]
 
 [tool.uv]

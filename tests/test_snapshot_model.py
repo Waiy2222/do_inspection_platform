@@ -142,7 +142,7 @@ def test_snapshot_ddl_has_identity_and_captured_at_default():
 def test_snapshot_check_params_source_values():
     checks = _check_texts(_snapshot_table())
     expected = (
-        "params_source IN ('activity_sample', 'synthesized', 'user_provided', "
+        "params_source IN ('log_sample', 'synthesized', 'user_provided', "
         "'not_required', 'none')"
     )
     assert any(expected in c for c in checks), (

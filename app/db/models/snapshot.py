@@ -27,7 +27,7 @@ class Snapshot(Base):
     __tablename__ = "snapshot"
     __table_args__ = (
         CheckConstraint(
-            "params_source IN ('activity_sample', 'synthesized', 'user_provided', "
+            "params_source IN ('log_sample', 'synthesized', 'user_provided', "
             "'not_required', 'none')",
             name="ck_snapshot_params_source",
         ),

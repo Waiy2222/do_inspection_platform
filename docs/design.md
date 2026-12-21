@@ -1,6 +1,6 @@
 # 数据库慢查询巡检与优化平台 · 设计文档
 
-> 状态：v0.3（2026-12-10）。由 v0.2（2026-12-09）合并 12-09 ～ 12-10 的平台层定稿更新。
+> 状态：v0.4（2026-12-21）。在 v0.3（2026-12-10）基础上合并 2026-12-11 ～ 12-21 实施阶段修订（CSV 日志参数、v1 全局串行、task / log_cursor / evidence 表、全局配置与 schema_version 实现细节、第 1 跳实现状态）。
 > 本文由用户口述、AI 整理成文。**内容以用户确认为准**。
 > 标记：✅ 已定（用户拍板）；⬜ 未定；💡 建议，可随时推翻。
 
@@ -24,7 +24,7 @@
 
 | 跳 | 做什么 | 谁做 | 输出去向 | 失败时 |
 |---|---|---|---|---|
-| 1 发现 | 采集 `pg_stat_statements` 与 activity 参数；候选池过滤、初筛、测量 | 确定性代码（初筛拿不准的交给 Agent） | 卡片 + 快照 + 初筛结论 | 库连不上 → 记录并跳过，不影响其他库 |
+| 1 发现 | 采集 `pg_stat_statements` 与 CSV 慢查询日志（参数）；候选池过滤、初筛、测量 | 确定性代码（初筛拿不准的交给 Agent） | 卡片 + 快照 + 初筛结论 + evidence（`has_room` 时建 task） | 库连不上 → 记录并跳过，不影响其他库 |
 | 2 诊断 | Agent 用只读诊断工具做 tool-use 循环，取证后判断原因 | Agent（工具只读） | 诊断 JSON，落库 | 计划/参数拿不到 → 按参数协议降级或待人工；产物不合法 → 回喂重试 1 次 → 待人工 |
 | 3 生成 | 独立 session，只带「诊断结论 + 被引用证据 + 查询原文」产出改动方案 | Agent | 方案 JSON，经 `pglast` 校验 | 同上；越界语句连续 2 次 → 待人工 + 审计 |
 | 4 验证 | 在沙箱执行改动、采样、比对结果集；代码判定并通过独立复跑复核 | Agent 操作沙箱工具，代码判定 | attempt 记录 + `final_verification` | 基础设施错自动重试 1 次；哈希不一致 → 待人工 |
@@ -52,7 +52,6 @@
 - 文档 RAG
 - 多智能体角色拆分；审查 Agent（v1.1 用消融实验证明收益后再加）
 - 沙箱子集拷贝（v1 全量拷贝，v1.1 再做）
-- CSV 日志参数解析（v1.1，覆盖预编译语句的绑定参数）
 - MCP server（Phase 5 后 / Phase 6 才做只读对外演示）
 - 案例记忆与评测集：不在主流程中阻塞开发，作为 Phase 5 消融 / 外部实验台并行推进
 
@@ -120,7 +119,7 @@
 
 **四前提**：
 
-- P1 计划拿得到（否则 `cannot_screen`，连续 3 轮 → 待人工）；
+- P1 计划拿得到（否则 `cannot_screen`；同一卡最近连续 3 轮快照都是 `cannot_screen` → `card.status=needs_human`，不建 task）；
 - P2 单表、单扫描节点（否则 `has_room`）；
 - P3 参数：无占位符 → `not_required` 照常筛；有占位符拿不到值 → 可用 `GENERIC_PLAN` 出计划（是否转人工按参数协议）；
 - P4 统计新鲜：`reltuples > 0`、分析过、`n_mod_since_analyze / reltuples ≤ 10%`，否则 `has_room`。
@@ -131,7 +130,7 @@
 
 **其余 → `has_room`**，建 task。
 
-**记录**：结果写 snapshot 的 `screen_verdict / screen_reason / screen_detail`；card 仍是纯身份；初筛 EXPLAIN 记 evidence（`step_id` 可空，带 `run_id`/`card_id`、`plan_source`、plan hash）。
+**记录**：结果写 snapshot 的 `screen_verdict / screen_reason / screen_detail`；card 仍是纯身份；初筛 EXPLAIN 记 evidence（完整版 evidence 表；`step_id` 可空，带 `run_id`/`card_id`、`plan_source`、plan hash；计划原文存 `payload` JSONB，`raw_hash` = 规范化 plan JSON 的 SHA-256；拿不到计划也记一行 `status=error`；守门跳过不 EXPLAIN 的不写）。
 
 **阈值**（配置化）：`tiny_rows=1000`、`max_selectivity=0.10`、`stats_freshness_ratio=0.10`。
 
@@ -170,9 +169,10 @@ evidence：一次工具调用一行，FK 到 card 与 diagnosis/task
 
 ### 6.4 task（一次完整优化流程）
 
-- 幂等键 = `card_id + schema_version`。
+- 幂等键 = `(card_id, schema_version)`；每次创建 task 另有 `retry_no`（0 首次，1+ 重试 / 重跑），唯一约束 `(card_id, schema_version, retry_no)`。
 - 创建策略（选 B）：同一 `(card_id, schema_version)` 只建一次自动任务，终态后不自动重建。
-- 例外：失败 / 取消可重试（累计上限 3）；手动重跑；schema 变化；v1.1 回归检测。
+- 例外：失败 / 取消可重试（累计上限 3，新建 task 且 `retry_no` 递增）；手动重跑；schema 变化（新 `schema_version` 建新 task，旧版本非终态 task 置 `invalidated`）；v1.1 回归检测。
+- 表字段（已建，2026-12-21）：`id`、`card_id`（FK card）、`schema_version`、`retry_no`、`status`（pending / diagnosing / optimizing / completed / unsolvable / needs_human / failed / cancelled / invalidated）、`config` JSONB、`created_at`、`started_at`、`finished_at`、`updated_at`、`lease_until`、`exec_attempts`、`error_kind`、`error_detail`。
 
 ### 6.5 session / diagnosis / proposal / attempt
 
@@ -185,14 +185,14 @@ evidence：一次工具调用一行，FK 到 card 与 diagnosis/task
 
 ### 6.6 run 粒度
 
-- 一个实例的一次巡检 = 一个 run；多实例天然并行，失败隔离。
+- 一个实例的一次巡检 = 一个 run；失败按实例隔离（多实例并行的演进见 13.6，v1 先全局串行）。
 - card 状态是 task 的投影，run 状态是 task 的聚合。
 - run 状态：运行中 → 完成 / 部分失败 / 失败 / 取消。
 
 ### 6.7 配置冻结与参数绑定
 
-- **配置冻结**：task 创建时把全局配置整份拷进 `task.config`；改全局只影响新任务。参数：`pass_threshold=0.30`、`warmup=3`、`samples=20`、`max_rounds=3`、工具调用上限 `8/12`、`max_sandbox_changes=3`、token / 墙钟上限、model / prompt / tool version。
-- **SQL 绑定参数**：存 snapshot 的 `params` JSONB + `params_source = activity_sample | synthesized | user_provided | not_required | none`；无占位符标 `not_required`。
+- **配置冻结**：task 创建时把全局配置整份拷进 `task.config`；改全局只影响新任务。参数：`pass_threshold=0.30`、`warmup=3`、`samples=20`、`max_rounds=3`、工具调用上限 `8/12`、`max_sandbox_changes=3`、token / 墙钟上限、model / prompt / tool version。**v1 实现**：全局配置放代码默认值 `DEFAULT_TASK_CONFIG`（`app/config.py`，`load_global_config()` 返回独立副本；以后可替换为文件 / 表）；不放 DSN、密码、日志路径等部署配置。
+- **SQL 绑定参数**：存 snapshot 的 `params` JSONB + `params_source = log_sample | synthesized | user_provided | not_required | none`；无占位符标 `not_required`。
 
 ### 6.8 状态迁移依赖的参数
 
@@ -205,6 +205,7 @@ task 迁移只看：`status / diagnosis_valid / category / rounds_count / last_a
 - 对象按名字排序后拼规范化文本再哈希；附 `schema_version_algo=1`，便于换算法。
 - 数据量 / `ANALYZE` / 统计更新不算变化；无关表的 DDL 不影响该卡。
 - 用途：task 幂等键 = `card_id + schema_version`；结构变化 → 旧 task「已失效」。
+- **实现（2026-12-21）**：`extract_table_refs` 用 pglast 收集 RangeVar（无 schema 默认 `public`，排除 CTE 别名）；`compute_schema_version` 读列（`pg_attribute` + `pg_attrdef`：名 / 类型 / 非空 / 默认值）、约束（`pg_constraint` 的 `pg_get_constraintdef`）、索引（`pg_index` 的 `pg_get_indexdef`），按 `(schema, 表名)` 排序拼规范文本后 SHA-256；表不存在记 missing 标记。`schema_version_algo` 存于 card；task 只保存冻结的 `schema_version`，不重复存 algo。
 
 ## 七、状态机与异常处理
 
@@ -236,7 +237,7 @@ task 迁移只看：`status / diagnosis_valid / category / rounds_count / last_a
 | 取消 | 用户主动取消 |
 | 已失效 | schema 已变化（`schema_changed`），旧 task 不再适用 |
 
-card 状态除「已排除（初筛）」外均由最新 task 派生。
+card 状态除「已排除（初筛）」外均由最新 task 派生。旧 `schema_version` 下未结束的 task（pending / diagnosing / optimizing）在发现阶段被标为 `invalidated`（`error_kind=schema_changed`，写 `finished_at` / `updated_at`）；已终态 task 不动。
 
 ### 7.3 异常处理（2026-12-08 定稿）
 
@@ -254,7 +255,7 @@ card 状态除「已排除（初筛）」外均由最新 task 派生。
 | 取消 | 否 | **只允许手动重跑**（取消是用户主动意图） |
 | 复验基础设施错 | 自动重试 1 次 | 仍错 → 失败（不进待人工） |
 | 结果集哈希不一致 | 否 | 直接待人工 |
-| schema 变化 | 否 | → 已失效；新 schema 建新 task |
+| schema 变化 | 否 | → 旧版本非终态 task 置 `invalidated`（`schema_changed`）；新 schema 建新 task |
 | 进程崩溃 / 重启 | 否 | 非终态 task 统一记 `失败 / process_restart`，不续跑 |
 
 其他默认策略：终态不可变；待人工不自动重试；崩溃后启动对账扫描未关闭的沙箱与租约（`lease_until`）。
@@ -267,6 +268,7 @@ card 状态除「已排除（初筛）」外均由最新 task 派生。
 
 - 一次工具调用 = 一行证据；FK 到卡片与诊断；`payload` 用 JSONB；执行计划原文单独存，记哈希。
 - **通用信封**：`evidence_id`、`run_id`、`card_id`、`tool_name / tool_version`、`called_at`、`target`（db / schema / table）、`input`（含**实际参数值**）、`status / error`、`duration_ms`、`server_version`、`payload`、`raw_ref / raw_hash`。
+- **实现（2026-12-21）**：`inspection.evidence` 完整版已建（17 列：`id`、`run_id` FK、`card_id` FK、`task_id` 可空 FK、`step_id` 可空、`tool_name`、`tool_version`、`called_at`、`target` JSONB、`input` JSONB、`status` ok|error、`error`、`duration_ms`、`server_version`、`payload` JSONB、`raw_ref`、`raw_hash`；索引 card_id / task_id）。**原始计划存 DB**：初筛 EXPLAIN 写一行，`tool_name=explain_query`，`input={sql, parameters, plan_source}`，`payload={"plan": <Plan 节点>}`，`raw_hash=sha256(规范化 plan JSON)`，`raw_ref` 空；拿不到计划也记一行 `status=error`。诊断工具后续往同一张表写。
 
 各工具要点：
 
@@ -279,20 +281,21 @@ card 状态除「已排除（初筛）」外均由最新 task 派生。
 
 ## 九、参数与验证协议（2026-12-08 定稿）
 
-### 9.1 参数来源
+### 9.1 参数来源（✅ 2026-12-19 修订：改为 CSV 慢查询日志解析）
 
-- **常驻 activity 采样器**：每 5 秒查 `pg_stat_activity`（active、`query_id ≠ 0`、排除自身）；命中候选 queryid 时保存**原始 SQL（带字面量）**。
+- **CSV 慢查询日志解析（替代原常驻 activity 采样器）**：目标库 PG 开启 `logging_collector=on`、`log_destination=csvlog`、`log_min_duration_statement`（阈值可配置：开发期 `0` 全记，正式环境按需设阈值）、`log_parameter_max_length=-1`（绑定参数不截断）。平台在发现阶段**增量读取**新的 CSV 日志行（记录文件名与字节偏移，重启后从记录位置继续；首次无记录从最新日志文件尾开始；日志路径配置化），按 CSV 中的 `query_id` 对应 `pg_stat_statements.queryid`（PG 18 已实测：csvlog 共 26 列，第 25 列为 `query_id`，第 14 列 detail 带 `Parameters:`，与 `pg_stat_statements.queryid` 一致），过滤 `database_name` 为当前目标库并排除平台自身用户；命中候选时保存**原始 SQL（带字面量）与绑定参数**。冷门/低于日志阈值的短查询抓不到参数，按 9.2 降级。
+- **参数样本实现（2026-12-21）**：只收目标库、排除平台自身用户、phase 为 `statement` / `execute` 的日志行（`parse`/`bind` 不算执行）；同一 queryid 按 `(SQL, 参数文本)` 去重保留最近一次执行，每个 queryid 最多 20 组（`MAX_PARAM_SAMPLES=20`）；超限时按执行耗时排序均匀取 19 个分位点（含最快 / 最慢 / 中位附近）+ 最近一次执行。`snapshot.params = {"samples": [{sql, parameters, phase, log_time, user_name, duration_ms}, ...]}`，`parameters` 为 `{"$1": "'54321'"}` 原始文本（`statement` 行为带字面量的原始 SQL、`parameters={}`）。游标落 `inspection.log_cursor` 表（`db_id` 唯一，`file_name` + `byte_offset` + `updated_at`）。
 - **原样存、原样执行**，不做「值填回 `$n` 模板」的字符串拼接；`params` 只作证据。
-- 前置条件：`track_activity_query_size=16kB` 并重启（默认 1024 会截断长 SQL）。**当前尚未设置，待办。**
-- 优先级：真实参数 > 手动 `user_provided` > `none`。v1.1 加 CSV 日志解析（覆盖预编译语句绑定参数）。
-- 抓取名单：当轮候选池 ∩ 按 `total_exec_time` 排前 N（按库过滤、排除自身）+ 500 条内存环形缓冲兜底。
+- 平台不再需要常驻 `pg_stat_activity` 采样协程，也不再依赖 `track_activity_query_size=16kB`（后端参数可保留）。
+- 优先级：日志抓到的真实参数（`log_sample`） > 手动 `user_provided` > `none`。
 - 密度软过滤：`calls ÷ stats_reset 以来天数 < 1 次/天` → 标 `low_reuse`，不自动建 task、转待人工，参数照抓。
 - 无参数查询（SQL 无 `$n`）：`params_source=not_required`，照常诊断，不算「参数缺失」。
 
 ### 9.2 参数缺失时的降级
 
 - 诊断可不绑参数，用 `EXPLAIN (GENERIC_PLAN)`（PG 16+，`plan_source=prod_generic`）。
-- 有真实参数则生产 `EXPLAIN` 估算（`prod_estimated`）；真实行数只在沙箱 `ANALYZE`（`sandbox_analyze`）。
+- 有真实参数（日志抓取 / `user_provided`）则生产 `EXPLAIN` 估算（`prod_estimated`）；真实行数只在沙箱 `ANALYZE`（`sandbox_analyze`）。
+- 实现（2026-12-21）：有日志参数时用 asyncpg prepare 拿参数类型，再借 PG 类型输入函数把日志文本（`'54321'` / `'{1,2,3}'` / `NULL` 等）转成绑定值后执行 `EXPLAIN (VERBOSE, FORMAT JSON)`（`prod_estimated`）；无参数时用 psql 简单协议执行 `EXPLAIN (VERBOSE, FORMAT JSON, GENERIC_PLAN)`（`prod_generic`；asyncpg 扩展协议绑值会按假值出计划，故不用）。EXPLAIN 拿不到计划 → 初筛 `cannot_screen/no_plan`，记 evidence `status=error`。
 - 验证按改动类型：`add_index` / `analyze` 可用代表 / 合成参数；`rewrite_sql` **必须真实参数**，否则待人工。
 - 原则修订为：**合成参数只用于结构诊断和索引类验证，不用于改写判定。**
 
@@ -433,10 +436,10 @@ v1 全量拷贝；子集（相关表 + 按父键级联抽样）只留配置开�
 ### 13.1 平台元数据库
 
 - **PostgreSQL**，不用 SQLite；**独立库 `db_inspection`**，不塞进 `postgres` 维护库；**专用角色 `inspector_app`**，与 `inspector_ro` / `inspector_admin` / `inspector_sandbox` 隔离。
-- **主键 = `BIGINT GENERATED ALWAYS AS IDENTITY` 代理键**，所有元数据表统一；自然键作 `UNIQUE` 约束（card 的 `(db_id, queryid)`、task 的 `(card_id, schema_version)`），不拿自然键当主键。理由：单机单写者、证据 / 事件表量大、调试可读。
+- **主键 = `BIGINT GENERATED ALWAYS AS IDENTITY` 代理键**，所有元数据表统一；自然键作 `UNIQUE` 约束（card 的 `(db_id, queryid)`、task 的 `(card_id, schema_version, retry_no)`），不拿自然键当主键。理由：单机单写者、证据 / 事件表量大、调试可读。
 - **schema 布局**：平台表全部放专用 `inspection` schema；连接设 `search_path=inspection,public`，`public` 不放平台表。
-- **表清单（15 张）**：`target_db`、`run`、`card`、`snapshot`、`task`、`session`、`diagnosis`、`proposal`、`attempt`、`evidence`、`event`、`sandbox`、`memory_cases`、`report`、`llm_usage`；Alembic 另建 `alembic_version`。
-- **字段级设计推迟到实施时定**（用户决定）：各表字段、索引、约束；`report` 是否独立表；`final_verification` 放哪；`sandbox` 登记表形态；全局配置放文件还是表；原始计划存 DB 还是文件；`event` 表形态。
+- **表清单（16 张）**：`target_db`、`run`、`card`、`snapshot`、`log_cursor`、`task`、`session`、`diagnosis`、`proposal`、`attempt`、`evidence`、`event`、`sandbox`、`memory_cases`、`report`、`llm_usage`；Alembic 另建 `alembic_version`。**已建（2026-12-21）**：`run`、`card`、`snapshot`、`log_cursor`、`task`、`evidence`；`log_cursor` 为实现日志增量读取新增。
+- **字段级设计在实施时逐表确定**：已完成 run / card / snapshot / log_cursor / task / evidence；`report` 是否独立表、`final_verification` 放哪、`sandbox` 登记表形态、`event` 表形态仍推迟。已定：全局配置 v1 放代码默认值（`DEFAULT_TASK_CONFIG` + `load_global_config()`，以后可换文件 / 表）；原始计划存 DB（`evidence.payload` JSONB + `raw_hash`），不落文件。
 - **被巡检库登记**：v1 的 DSN 写 `.env`（已 gitignore），启动时读入；v1 只接 `sample_target`；`target_db` 表暂不使用或只存非敏感元信息。接第二个库 / 网页加库时升级为「表存元信息 + 密码走环境变量」。
 
 ### 13.2 代码目录分层（选 A：技术分层）
@@ -458,7 +461,7 @@ tests/  scripts/  alembic/  docs/
 
 ### 13.3 定时触发（选 A，后接 B）
 
-- **A**：先做 CLI 入口 `python -m app.cli run` 跑一次巡检，第 1 跳逻辑都挂它。
+- **A（已实现，2026-12-21）**：CLI 入口 `python -m app.cli run` 跑一次巡检；打印 `run #id status: candidates=.. snapshots=.. tasks=.. failed=..`；退出码 0 成功 / partial_failed、1 失败、2 已有巡检占用；用全局 `pg_try_advisory_lock` 防重入。
 - **B**：再加进程内 APScheduler 定时调用同一入口；防重入——上一轮未完成不触发。
 - Windows 计划任务作备选；外部队列排除。
 
@@ -479,11 +482,23 @@ tests/  scripts/  alembic/  docs/
 - **运维日志**：Python logging 轮转（控制台 + 按天文件，保留 7 天），与 `event` 表分工。
 - 不抄 dsh 的 JSONL / zstd、写后批处理、文件代际迁移。
 
-### 13.6 并发与防重入（选 A：全局串行）
+### 13.6 并发与防重入（✅ 2026-12-19 修订：v1 先串行）
+
+**v1 采用全局串行**：
 
 - 同一时刻只允许一个 run；run 内一次只处理一个 task（一个沙箱）。
 - 定时触发撞上运行中 → 跳过并记日志，不补跑；手动 CLI 撞上 → 报错退出。
-- 每 task 用 PostgreSQL advisory lock / lease 占住，第二个写者拒绝；`max_concurrency=1` 配置化。
+- 用全局 PostgreSQL advisory lock 防重入；每 task 另用 advisory lock / lease 占住，第二个写者拒绝；`max_concurrency=1` 配置化。
+- **为什么先串行**：v1 单库单人、没有吞吐诉求；沙箱 v1 全量拷贝、LLM 有预算与限流，并发会争抢磁盘 IO / PG 连接与 CPU / LLM 配额，还会让 benchmark 测量被邻居干扰而失真；并发写 `run / card / event / 预算` 会显著增加复杂度。
+- 业务用户并发执行查询不受影响。`pg_stat_statements` 按 `(userid, dbid, queryid)` 分行，同一 `queryid` 的多行在写库前按 queryid 聚合（先排除平台自身 userid），合并后的统计写入 `snapshot`，`card` 仍按 `(db_id, queryid)` 唯一。
+
+**未来多库（v1.1+）演进方向（现在不实现）**：
+
+- 环境隔离（每 task 独立沙箱、独立连接）保证并行时「不写坏」，但不能消除共享资源争抢（磁盘 IO、PG 连接与 CPU、LLM 限流与预算）。
+- 发现阶段（读统计 → 候选池 → 初筛 → 写 card/snapshot）只读、轻量，可按库并行。
+- 执行/验证阶段（task → LLM → 沙箱）受全局 `max_concurrency` 以及令牌桶 / 连接配额 / 沙箱配额限制。
+- 锁粒度由全局降为按库 / 按 task，撞车判定按库进行。
+- 数据库层兜底：唯一约束 + `INSERT ... ON CONFLICT DO UPDATE`（upsert）。
 
 ### 13.7 前端、页面与报告
 
@@ -496,23 +511,35 @@ tests/  scripts/  alembic/  docs/
 
 - **数据保留（选 A）**：v1 永久保留；提供 `python -m app.cli prune --before <日期>` 手动清理命令兜底；数据量大后再升级分层 TTL。
 - **时区（选 A）**：所有时间字段用 `timestamptz`，底层统一 UTC；展示层转 Asia/Shanghai；代码里禁止存本地墙上时间。
-- **activity 采样器（选 A）**：平台进程内后台协程，每 5 秒采样 `pg_stat_activity`；500 条内存环形缓冲，重启丢失可接受。
+- **日志参数读取（选 A，2026-12-19 修订，2026-12-21 更新）**：平台发现阶段增量读取目标库 CSV 日志文件；不再需要进程内后台采样协程；游标持久化到 `inspection.log_cursor`（`db_id` 唯一，`file_name` + `byte_offset` + `updated_at`），首次无记录从最新文件尾开始，之后从记录位置继续。日志文件路径走配置（本机 `data/log/postgresql-*.csv`），`params_source` 新值为 `log_sample`（`snapshot` 的 CHECK 约束已迁移）。
 - **初始化与部署（选 A+C）**：开发期本地运行（scoop PG + `.venv`）；`scripts/init_db.sql`（建库 / 角色 / 权限）+ `scripts/init_inspection_db.sql`（schema / 扩展）+ README；仓库保留 `docker-compose.yml` 作 v1.1 一键演示 / 部署（需 Docker Desktop，届时迁移或重灌 `sample_target` 数据）。
-- **测试（1A + 2A）**：TDD 红-绿-重构；分层渐进——纯逻辑单测 + 真实 PG 集成优先，Agent Loop 用 mock LLM，API / 端到端后补；测试库用本机 PG 专用库（`db_inspection_test` / `sandbox_test`），测试前清空重建，与 `sample_target` 物理隔离；Docker 就绪后可平滑升级 testcontainers。绝不 mock：PG 执行计划 / DDL 行为、生产 / 沙箱连接边界、结果集比对语义、事件 seq 连续性。
+- **测试（1A + 2A）**：TDD 红-绿-重构；分层渐进——纯逻辑单测 + 真实 PG 集成优先，Agent Loop 用 mock LLM，API / 端到端后补；测试库用本机 PG 专用库（`db_inspection_test` / `sandbox_test`），测试前清空重建，与 `sample_target` 物理隔离；Docker 就绪后可平滑升级 testcontainers。绝不 mock：PG 执行计划 / DDL 行为、生产 / 沙箱连接边界、结果集比对语义、事件 seq 连续性。（2026-12-21 现状：纯逻辑单测 + 真实本机 PG 集成测试；集成测试直连 `db_inspection`（外层事务回滚）与 `sample_target`（只读；标记查询会留在 `pg_stat_statements`）；专用测试库尚未拆出。）
 
 ### 13.9 已解决的设计缺口
 
 - `schema_version`：见 6.9（pglast 提取涉及表，对表结构做 SHA-256）。
 - 结果集哈希：见 9.4（排序后整表 SHA-256，多重集语义，超行数上限转待人工）。
+- 全局 task 配置：v1 放代码默认值（`app/config.py` 的 `DEFAULT_TASK_CONFIG` + `load_global_config()`），建 task 时整份冻结进 `task.config`；后续可替换为文件 / 表。
+- 原始计划存储：v1 存 DB（`evidence.payload` JSONB）+ `raw_hash`（规范化 plan JSON 的 SHA-256），不落文件。
+- 失败重试 / 失效：`failed` / `cancelled` 自动重试累计 ≤3，新建 task 且 `retry_no` 递增；`schema_version` 变化时旧版本非终态 task 置 `invalidated / schema_changed`，终态不动。
+- `cannot_screen`：同一卡最近连续 3 轮快照都是 `cannot_screen` → `card.status=needs_human`。
 - 仍推迟：5.2 达标线 / 5.3 频率 / 5.4 轮数最终数字（先用 30% / 5 分钟 / 3 轮，开发期校准）；prompt 内容与 token 数字；RAG / MCP 实现细节（Phase 5/6）。
 
-## 十四、下一步
+## 十四、实现状态与下一步（2026-12-21）
 
-1. 环境准备：`git init`；执行 `ALTER SYSTEM SET track_activity_query_size='16kB'` 并重启 PG。
-2. 建目录骨架（`app/` 按 13.2），配置 `pydantic-settings`、Alembic、测试夹具。
-3. 从第 1 跳「发现」开始 TDD：候选池过滤 → 初筛 → 采集 → 快照入库。
-4. 表字段、索引、约束在实施时逐表确定（见 13.1）。
-5. 评测用例可与开发并行开始攒。
-6. RAG / MCP 在 Phase 5/6 再实现。
+**第 1 跳「发现」已闭环（实现）**：
 
-> 实现状态（2026-12-10）：仍在设计阶段，`app/`、`tests/` 尚无代码，仓库未 `git init`。本文 v0.3 已合并截至 2026-12-10 的平台层全部定稿。
+- 读取层：`pg_stat_statements` 读取 + 完整性校验 + 按 queryid 聚合；CSV 日志解析 / 增量读取 / 游标落库；EXPLAIN（真实参数 `prod_estimated` / `GENERIC_PLAN` `prod_generic`）+ 表统计；`schema_version`（pglast）。
+- 纯逻辑：候选池过滤与 `low_reuse`；日志参数匹配（≤20 组去重、耗时代表）；初筛（形状 A / B、P1–P4）；单卡守门 / 重试 / 初筛映射。
+- 落库与入口：`app/service/discovery.py` 编排；表 `run / card / snapshot / task / log_cursor / evidence` 已建；`python -m app.cli run` + 全局 advisory lock；目标库不可达 / 单卡失败分别记 `failed` / `partial_failed`。
+- 测试：纯逻辑单测 + 真实本机 PG 集成测试，覆盖正常流程及 `already_optimal` / `no_room` / `low_reuse` / `log_sample` / `cannot_screen` 3 轮 / `failed` 重试 / schema 失效 / `partial_failed`。
+
+**下一步**：
+
+1. 第 2 跳「诊断」：task 状态机推进、`event` 表、`session` / `diagnosis` 表、DeepSeek 客户端、tool-use 循环、6 个只读工具（`evidence` 表已就绪）。
+2. 第 3 跳「生成」：方案 JSON 契约 + `pglast` 校验。
+3. 第 4 跳「验证」：沙箱模板 / 克隆、benchmark、结果集哈希、`attempt` 表。
+4. 第 5 跳「展示」：`report` 表、FastAPI + Jinja2 三页、HTML / Markdown 报告导出。
+5. 平台层：`event` 事件溯源、APScheduler 定时触发、`prune` 命令、启动对账。
+6. Phase 5/6：评测集 / 消融、RAG（`memory_cases`）、MCP 只读演示。
+7. 测试 / 部署补齐：`db_inspection_test` / `sandbox_test` 专用测试库、`docker-compose.yml`。

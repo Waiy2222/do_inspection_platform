@@ -56,3 +56,40 @@ def test_get_settings_is_cached(monkeypatch):
     assert get_settings() is get_settings()
 
     get_settings.cache_clear()
+
+
+def test_settings_target_log_dir_is_optional_and_read_from_env(monkeypatch):
+    _set_urls(
+        monkeypatch,
+        meta=_ASYNC_PG + "db_inspection",
+        target=_ASYNC_PG + "sample_target",
+        admin=_ASYNC_PG + "postgres",
+    )
+    monkeypatch.delenv("TARGET_LOG_DIR", raising=False)
+    assert Settings(_env_file=None).target_log_dir is None
+
+    monkeypatch.setenv("TARGET_LOG_DIR", "C:/pgdata/log")
+    assert Settings(_env_file=None).target_log_dir == "C:/pgdata/log"
+
+
+def test_global_task_config_has_design_defaults():
+    from app.config import load_global_config
+
+    config = load_global_config()
+
+    assert config["pass_threshold"] == 0.30
+    assert config["warmup"] == 3
+    assert config["samples"] == 20
+    assert config["max_rounds"] == 3
+    assert config["tool_call_limit_diagnosis"] == 8
+    assert config["tool_call_limit_optimize"] == 12
+    assert config["max_sandbox_changes"] == 3
+
+
+def test_global_task_config_returns_independent_copy():
+    from app.config import load_global_config
+
+    first = load_global_config()
+    first["warmup"] = 99
+
+    assert load_global_config()["warmup"] == 3
