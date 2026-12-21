@@ -534,12 +534,24 @@ tests/  scripts/  alembic/  docs/
 - 落库与入口：`app/service/discovery.py` 编排；表 `run / card / snapshot / task / log_cursor / evidence` 已建；`python -m app.cli run` + 全局 advisory lock；目标库不可达 / 单卡失败分别记 `failed` / `partial_failed`。
 - 测试：纯逻辑单测 + 真实本机 PG 集成测试，覆盖正常流程及 `already_optimal` / `no_room` / `low_reuse` / `log_sample` / `cannot_screen` 3 轮 / `failed` 重试 / schema 失效 / `partial_failed`。
 
-**下一步**：
+**第 2 跳前置计划表（2026-12-21 排定）**：
 
-1. 第 2 跳「诊断」：task 状态机推进、`event` 表、`session` / `diagnosis` 表、DeepSeek 客户端、tool-use 循环、6 个只读工具（`evidence` 表已就绪）。
+发现阶段目前把异常状态只写在 `run / card / task / snapshot / evidence` 的状态字段里（投影 + 现场证据），还没有事件真源和运维日志；以下先在进入第 2 跳主体前补齐：
+
+| 顺序 | 任务 | 内容 | 状态 |
+|---|---|---|---|
+| 0.1 | 建 `event` 表 + 事件写入 | append-only 业务事件真源（设计 13.5：`event_type`、`payload JSONB`，会话事件后续带 `session_id` + 连续 `seq`）；run / card / task 状态与事件同事务更新，状态字段作为投影；补 run / card / 发现阶段的事件词汇（如 `run/started`、`run/finished`、`task/created`、`task/status_changed`、`task/finished`、`task/recovered` 等） | 计划 |
+| 0.2 | 配置 Python logging 运维日志 | 控制台 + 按天文件保留 7 天（设计 13.8）；目标库连接 / 读取失败、日志目录读失败、单卡 `candidate_failed` traceback、校验行级问题明细进运维日志（与 `event` 表分工） | 计划 |
+| 0.3 | 发现阶段异常接入事件 / 运维日志 | run `failed / partial_failed`（含 `error_kind / error_detail`）、card `excluded / needs_human`（`low_reuse`、`cannot_screen` 连续 3 轮、`retry_limit_reached`）、task `created / invalidated(schema_changed)` 写事件；`ValidationIssue` 行级问题持久化（事件 payload 或 run 摘要）不再丢失 | 计划 |
+| 0.4 | 异常处置修正 | `cancelled` 不再自动重试，只允许手动（对齐设计 7.3；`_RETRYABLE_STATUSES` 只留 `failed`）；后续用 `error_kind` 区分可重试 / 不可重试的 `failed` | 计划 |
+| 0.5 | 人工动作与对账（可与状态机并行） | 手动动作入口（重跑 / 标记已处理 / 强制跳过 `low_reuse` / 重试耗尽后手动新建 task）；启动 / 下次运行对账把僵死 `running` run 与非终态 task 收敛为 `failed / process_restart`（不续跑）；`lease_until` 续租与过期回收 | 计划 |
+
+**后续阶段**：
+
+1. 第 2 跳「诊断」：task 状态机推进、`session` / `diagnosis` 表、DeepSeek 客户端、tool-use 循环、6 个只读工具（`evidence` 表与前置 0.1 事件表已就绪）。
 2. 第 3 跳「生成」：方案 JSON 契约 + `pglast` 校验。
 3. 第 4 跳「验证」：沙箱模板 / 克隆、benchmark、结果集哈希、`attempt` 表。
 4. 第 5 跳「展示」：`report` 表、FastAPI + Jinja2 三页、HTML / Markdown 报告导出。
-5. 平台层：`event` 事件溯源、APScheduler 定时触发、`prune` 命令、启动对账。
+5. 平台层：APScheduler 定时触发、`prune` 命令、启动对账（与 0.5 合并）。
 6. Phase 5/6：评测集 / 消融、RAG（`memory_cases`）、MCP 只读演示。
 7. 测试 / 部署补齐：`db_inspection_test` / `sandbox_test` 专用测试库、`docker-compose.yml`。
