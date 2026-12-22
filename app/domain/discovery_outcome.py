@@ -4,10 +4,10 @@
 把「守门 + 初筛结论 + 参数」拼成要写库的字段：
 
 - 守门（不花 EXPLAIN、不建 task）：
-  - 同 (card_id, schema_version) 已有非失败/取消的 task → not_applicable / existing_task
+  - 同 (card_id, schema_version) 已有非 failed 的 task（含 cancelled）→ not_applicable / existing_task
   - low_reuse → not_applicable / low_reuse，card 转 needs_human，参数照写
-  - 最近 task 是 failed / cancelled 且未到自动重试上限 → 允许重试（retry_no + 1）
-  - 最近 task 是 failed / cancelled 且已到上限 → not_applicable / retry_limit_reached
+  - 最近 task 是 failed 且未到自动重试上限 → 允许重试（retry_no + 1）
+  - 最近 task 是 failed 且已到上限 → not_applicable / retry_limit_reached
 - 通过守门后看初筛：
   - has_room → 建 task（status=pending），card=pending
   - already_optimal / no_room → card=excluded，不建 task
@@ -21,12 +21,13 @@ from app.domain.candidate_pool import Candidate
 from app.domain.log_params import SnapshotParams
 from app.domain.screening import ScreenResult
 
-# 失败 / 取消后自动重试累计上限（design 6.4 / 7.3）
+# 失败后自动重试累计上限（design 6.4 / 7.3）
 MAX_AUTO_RETRIES = 3
 # 计划连续拿不到（cannot_screen）多少轮后转待人工（design 5.6 P1）
 CANNOT_SCREEN_HUMAN_THRESHOLD = 3
 
-_RETRYABLE_STATUSES = frozenset({"failed", "cancelled"})
+# 只有 failed 可自动重试；cancelled 是用户主动意图，只允许手动重跑（design 7.3）
+_RETRYABLE_STATUSES = frozenset({"failed"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +81,10 @@ def check_task_gate(
 ) -> GateDecision:
     """决定这张卡要不要进初筛、要不要（在 has_room 时）新建 task。
 
-    - 已有非 failed/cancelled 的 task：不筛，card 状态投影自该 task
+    - 已有非 failed 的 task（含 cancelled）：不筛，card 状态投影自该 task
     - low_reuse：不筛，card 转 needs_human（已有 completed 等 task 时以 task 为准）
-    - 最近 task 为 failed/cancelled 且 retry_no < max_auto_retries：允许重试
-    - 最近 task 为 failed/cancelled 且 retry_no >= max_auto_retries：不筛，停止重试
+    - 最近 task 为 failed 且 retry_no < max_auto_retries：允许重试
+    - 最近 task 为 failed 且 retry_no >= max_auto_retries：不筛，停止重试
     """
     if latest_task is not None and latest_task.status not in _RETRYABLE_STATUSES:
         return GateDecision(

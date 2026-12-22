@@ -1,10 +1,11 @@
 """ORM 模型集中导出入口；Alembic 从这里发现所有表。"""
 
 from app.db.models.card import Card
+from app.db.models.event import Event
 from app.db.models.evidence import Evidence
 from app.db.models.log_cursor import LogCursorState
 from app.db.models.run import Run
 from app.db.models.snapshot import Snapshot
 from app.db.models.task import Task
 
-__all__ = ["Card", "Evidence", "LogCursorState", "Run", "Snapshot", "Task"]
+__all__ = ["Card", "Event", "Evidence", "LogCursorState", "Run", "Snapshot", "Task"]

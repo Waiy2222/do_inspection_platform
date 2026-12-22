@@ -32,6 +32,8 @@ class Settings(BaseSettings):
 
     # 目标库 PG 的 CSV 日志目录（用于读取带参数的原始 SQL；可不配）
     target_log_dir: str | None = None
+    # 平台运维日志目录（Python logging 按天文件；不配则用项目根目录下 logs/）
+    log_dir: str | None = None
 
     @field_validator("meta_database_url", "target_database_url", "admin_database_url")
     @classmethod

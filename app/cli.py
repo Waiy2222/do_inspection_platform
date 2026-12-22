@@ -5,6 +5,8 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
+from app.config import get_settings
+from app.infra.logging_setup import configure_logging
 from app.service.discovery import DiscoveryAlreadyRunningError, execute_discovery
 
 
@@ -15,6 +17,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
+        configure_logging(get_settings().log_dir)
         try:
             report = asyncio.run(execute_discovery())
         except DiscoveryAlreadyRunningError as exc:
