@@ -24,6 +24,7 @@ from app.domain.discovery_outcome import (
     assemble_candidate_outcome,
     check_task_gate,
 )
+from app.domain.events import EventType
 from app.domain.log_params import (
     SnapshotParams,
     match_log_entries,
@@ -241,7 +242,7 @@ async def _finish_run_with_event(
     )
     await insert_event(
         meta_conn,
-        event_type="run/finished",
+        event_type=EventType.RUN_FINISHED,
         run_id=run_id,
         payload={
             "status": status,
@@ -281,7 +282,7 @@ async def _process_candidate(
         for invalidated_id in invalidated_ids:
             await insert_event(
                 meta_conn,
-                event_type="task/invalidated",
+                event_type=EventType.TASK_INVALIDATED,
                 run_id=run_id,
                 card_id=card_state.id,
                 task_id=invalidated_id,
@@ -371,7 +372,7 @@ async def _process_candidate(
         )
         await insert_event(
             meta_conn,
-            event_type="task/created",
+            event_type=EventType.TASK_CREATED,
             run_id=run_id,
             card_id=card_id,
             task_id=task_id,
@@ -387,7 +388,11 @@ async def _process_candidate(
     ):
         await insert_event(
             meta_conn,
-            event_type=f"card/{outcome.card_status}",
+            event_type=(
+                EventType.CARD_EXCLUDED
+                if outcome.card_status == "excluded"
+                else EventType.CARD_NEEDS_HUMAN
+            ),
             run_id=run_id,
             card_id=card_id,
             payload={
@@ -420,7 +425,7 @@ async def run_discovery(
     run_id = await create_run(meta_conn, trigger_source=trigger_source)
     await insert_event(
         meta_conn,
-        event_type="run/started",
+        event_type=EventType.RUN_STARTED,
         run_id=run_id,
         payload={"trigger_source": trigger_source},
     )
@@ -462,7 +467,7 @@ async def run_discovery(
     if stats_snapshot.issues:
         await insert_event(
             meta_conn,
-            event_type="run/validation_issues",
+            event_type=EventType.RUN_VALIDATION_ISSUES,
             run_id=run_id,
             payload={
                 "issues": [
@@ -642,7 +647,7 @@ async def execute_discovery(
                     run_id = await create_run(meta_conn, trigger_source=trigger_source)
                     await insert_event(
                         meta_conn,
-                        event_type="run/started",
+                        event_type=EventType.RUN_STARTED,
                         run_id=run_id,
                         payload={"trigger_source": trigger_source},
                     )

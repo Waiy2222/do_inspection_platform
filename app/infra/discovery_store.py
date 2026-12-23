@@ -8,6 +8,7 @@ import asyncpg
 
 from app.domain.candidate_pool import QueryStat
 from app.domain.discovery_outcome import LatestTask, SnapshotOutcome
+from app.domain.events import EventType, validate_event
 
 # 全局巡检锁的固定 advisory lock key（整个平台只允许一个 run 同时运行）
 RUN_ADVISORY_LOCK_KEY = 620_212_021
@@ -283,19 +284,33 @@ async def insert_event(
     run_id: int | None = None,
     card_id: int | None = None,
     task_id: int | None = None,
+    session_id: int | None = None,
+    seq: int | None = None,
     payload: dict[str, Any] | None = None,
 ) -> int:
-    """追加一条业务事件（只 INSERT，不更新）。"""
+    """追加一条业务事件（只 INSERT，不更新；写入前按事件注册表校验）。"""
+    validate_event(
+        event_type,
+        run_id=run_id,
+        card_id=card_id,
+        task_id=task_id,
+        session_id=session_id,
+        seq=seq,
+        payload=payload,
+    )
     return await conn.fetchval(
         """
-        INSERT INTO inspection.event (event_type, run_id, card_id, task_id, payload)
-        VALUES ($1, $2, $3, $4, $5::jsonb)
+        INSERT INTO inspection.event
+            (event_type, run_id, card_id, task_id, session_id, seq, payload)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
         RETURNING id
         """,
         event_type,
         run_id,
         card_id,
         task_id,
+        session_id,
+        seq,
         json.dumps(payload or {}, ensure_ascii=False),
     )
 
@@ -317,7 +332,7 @@ async def reconcile_stale_runs(conn: asyncpg.Connection) -> list[int]:
         )
         await insert_event(
             conn,
-            event_type="run/finished",
+            event_type=EventType.RUN_FINISHED,
             run_id=run_id,
             payload={
                 "status": "failed",
