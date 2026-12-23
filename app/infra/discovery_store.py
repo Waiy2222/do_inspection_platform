@@ -98,9 +98,9 @@ async def fetch_recent_screen_verdicts(
 
 async def invalidate_old_tasks(
     conn: asyncpg.Connection, card_id: int, *, old_schema_version: str
-) -> int:
+) -> list[int]:
     """表结构变化时，把旧 schema_version 下还没结束的 task 标为 invalidated。"""
-    status = await conn.execute(
+    rows = await conn.fetch(
         """
         UPDATE inspection.task
         SET status = 'invalidated', error_kind = 'schema_changed',
@@ -108,11 +108,12 @@ async def invalidate_old_tasks(
         WHERE card_id = $1
           AND schema_version = $2
           AND status IN ('pending', 'diagnosing', 'optimizing')
+        RETURNING id
         """,
         card_id,
         old_schema_version,
     )
-    return int(status.split()[-1])
+    return [row["id"] for row in rows]
 
 
 async def insert_evidence(
@@ -273,6 +274,63 @@ async def insert_task(
         retry_no,
         json.dumps(config, ensure_ascii=False),
     )
+
+
+async def insert_event(
+    conn: asyncpg.Connection,
+    *,
+    event_type: str,
+    run_id: int | None = None,
+    card_id: int | None = None,
+    task_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    """追加一条业务事件（只 INSERT，不更新）。"""
+    return await conn.fetchval(
+        """
+        INSERT INTO inspection.event (event_type, run_id, card_id, task_id, payload)
+        VALUES ($1, $2, $3, $4, $5::jsonb)
+        RETURNING id
+        """,
+        event_type,
+        run_id,
+        card_id,
+        task_id,
+        json.dumps(payload or {}, ensure_ascii=False),
+    )
+
+
+async def reconcile_stale_runs(conn: asyncpg.Connection) -> list[int]:
+    """启动对账：把上次进程被杀后遗留的 running run 收敛为 failed/process_restart。"""
+    rows = await conn.fetch(
+        "SELECT id FROM inspection.run WHERE status = 'running' ORDER BY id"
+    )
+    reconciled: list[int] = []
+    for row in rows:
+        run_id = row["id"]
+        await finish_run(
+            conn,
+            run_id,
+            status="failed",
+            error_kind="process_restart",
+            error_detail="inspection process stopped before finishing",
+        )
+        await insert_event(
+            conn,
+            event_type="run/finished",
+            run_id=run_id,
+            payload={
+                "status": "failed",
+                "error_kind": "process_restart",
+                "error_detail": "inspection process stopped before finishing",
+                "candidate_count": 0,
+                "snapshot_count": 0,
+                "task_count": 0,
+                "failed_count": 0,
+            },
+        )
+        reconciled.append(run_id)
+    return reconciled
 
 
 async def update_card_latest(

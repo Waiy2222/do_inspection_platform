@@ -140,14 +140,19 @@ def test_failed_task_can_retry_with_next_retry_no():
     assert outcome.card_status == "pending"
 
 
-def test_cancelled_task_can_retry_up_to_limit():
+def test_cancelled_task_is_not_auto_retried():
     outcome = _assemble(
         latest_task=LatestTask(status="cancelled", retry_no=2),
-        screening=ScreenResult("has_room", "no_shape_matched", {}),
+        screening=None,
     )
 
-    assert outcome.create_task is True
-    assert outcome.task_retry_no == 3
+    assert outcome.create_task is False
+    assert outcome.task_retry_no is None
+    assert outcome.card_status == "cancelled"
+    assert outcome.snapshot.screen_verdict == "not_applicable"
+    assert outcome.snapshot.screen_reason == "existing_task"
+    assert outcome.snapshot.screen_detail["latest_task_status"] == "cancelled"
+    assert outcome.snapshot.screen_detail["retry_no"] == 2
 
 
 def test_failed_task_at_retry_limit_is_not_retried():

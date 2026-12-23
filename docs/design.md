@@ -171,7 +171,7 @@ evidence：一次工具调用一行，FK 到 card 与 diagnosis/task
 
 - 幂等键 = `(card_id, schema_version)`；每次创建 task 另有 `retry_no`（0 首次，1+ 重试 / 重跑），唯一约束 `(card_id, schema_version, retry_no)`。
 - 创建策略（选 B）：同一 `(card_id, schema_version)` 只建一次自动任务，终态后不自动重建。
-- 例外：失败 / 取消可重试（累计上限 3，新建 task 且 `retry_no` 递增）；手动重跑；schema 变化（新 `schema_version` 建新 task，旧版本非终态 task 置 `invalidated`）；v1.1 回归检测。
+- 例外：失败可重试（累计上限 3，新建 task 且 `retry_no` 递增）；取消不自动重试（只允许手动重跑，详见 7.3）；手动重跑；schema 变化（新 `schema_version` 建新 task，旧版本非终态 task 置 `invalidated`）；v1.1 回归检测。
 - 表字段（已建，2026-12-21）：`id`、`card_id`（FK card）、`schema_version`、`retry_no`、`status`（pending / diagnosing / optimizing / completed / unsolvable / needs_human / failed / cancelled / invalidated）、`config` JSONB、`created_at`、`started_at`、`finished_at`、`updated_at`、`lease_until`、`exec_attempts`、`error_kind`、`error_detail`。
 
 ### 6.5 session / diagnosis / proposal / attempt
@@ -521,7 +521,7 @@ tests/  scripts/  alembic/  docs/
 - 结果集哈希：见 9.4（排序后整表 SHA-256，多重集语义，超行数上限转待人工）。
 - 全局 task 配置：v1 放代码默认值（`app/config.py` 的 `DEFAULT_TASK_CONFIG` + `load_global_config()`），建 task 时整份冻结进 `task.config`；后续可替换为文件 / 表。
 - 原始计划存储：v1 存 DB（`evidence.payload` JSONB）+ `raw_hash`（规范化 plan JSON 的 SHA-256），不落文件。
-- 失败重试 / 失效：`failed` / `cancelled` 自动重试累计 ≤3，新建 task 且 `retry_no` 递增；`schema_version` 变化时旧版本非终态 task 置 `invalidated / schema_changed`，终态不动。
+- 失败重试 / 失效：仅 `failed` 自动重试累计 ≤3，新建 task 且 `retry_no` 递增；`cancelled` 不自动重试（只允许手动重跑，7.3）；`schema_version` 变化时旧版本非终态 task 置 `invalidated / schema_changed`，终态不动。
 - `cannot_screen`：同一卡最近连续 3 轮快照都是 `cannot_screen` → `card.status=needs_human`。
 - 仍推迟：5.2 达标线 / 5.3 频率 / 5.4 轮数最终数字（先用 30% / 5 分钟 / 3 轮，开发期校准）；prompt 内容与 token 数字；RAG / MCP 实现细节（Phase 5/6）。
 

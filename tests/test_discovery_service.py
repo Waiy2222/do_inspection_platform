@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -10,10 +11,14 @@ import pytest
 from sqlalchemy.engine import make_url
 
 from app.config import Settings, get_settings, load_global_config
-from app.infra.discovery_store import RUN_ADVISORY_LOCK_KEY
+from app.domain.stats_validation import ValidationIssue
+from app.infra.discovery_store import (
+    RUN_ADVISORY_LOCK_KEY,
+    reconcile_stale_runs,
+)
 from app.infra.log_cursor_store import upsert_log_cursor
 from app.infra.query_log import LogCursor
-from app.infra.target_stats import to_asyncpg_dsn
+from app.infra.target_stats import TargetStatsSnapshot, to_asyncpg_dsn
 from app.service.discovery import (
     DiscoveryAlreadyRunningError,
     execute_discovery,
@@ -193,6 +198,37 @@ async def test_run_discovery_end_to_end_and_idempotent_gate(settings, tmp_path):
             "sample_target",
         )
 
+        events = await meta.fetch(
+            "SELECT event_type, card_id, task_id, payload FROM inspection.event "
+            "WHERE run_id = $1 ORDER BY id",
+            report.run_id,
+        )
+        assert events[0]["event_type"] == "run/started"
+        assert json.loads(events[0]["payload"]) == {
+            "trigger_source": "manual",
+        }
+        last = events[-1]
+        assert last["event_type"] == "run/finished"
+        assert not any(
+            e["event_type"] == "run/validation_issues" for e in events
+        ), "没有校验问题时不写 validation_issues 事件"
+        finished_payload = json.loads(last["payload"])
+        assert finished_payload["status"] == "completed"
+        assert finished_payload["error_kind"] is None
+        assert finished_payload["candidate_count"] == report.candidate_count
+        assert finished_payload["task_count"] == report.task_count
+        task_events = [
+            e
+            for e in events
+            if e["event_type"] == "task/created" and e["card_id"] == marker_card["id"]
+        ]
+        assert len(task_events) == 1
+        assert task_events[0]["task_id"] == task_row["id"]
+        assert json.loads(task_events[0]["payload"]) == {
+            "schema_version": marker_card["schema_version"],
+            "retry_no": 0,
+        }
+
         # 第二次运行：同卡已有 pending task，守门跳过，不重复建 task
         second = await run_discovery(
             meta,
@@ -219,6 +255,15 @@ async def test_run_discovery_end_to_end_and_idempotent_gate(settings, tmp_path):
             marker_card["id"],
         )
         assert task_rows == 1
+        second_events = await meta.fetch(
+            "SELECT event_type FROM inspection.event WHERE run_id = $1 ORDER BY id",
+            second.run_id,
+        )
+        assert second_events[0]["event_type"] == "run/started"
+        assert second_events[-1]["event_type"] == "run/finished"
+        assert not any(
+            e["event_type"] == "task/created" for e in second_events
+        ), "守门跳过不应产生 task/created 事件"
         cursor_after = await meta.fetchrow(
             "SELECT file_name, byte_offset FROM inspection.log_cursor WHERE db_id = $1",
             "sample_target",
@@ -241,7 +286,8 @@ async def test_execute_discovery_rejects_when_run_lock_held(settings):
         await blocker.close()
 
 
-async def test_execute_discovery_records_failed_run_when_target_unreachable(settings):
+async def test_execute_discovery_records_failed_run_when_target_unreachable(settings, caplog):
+    caplog.set_level(logging.ERROR)
     bad = settings.model_copy(
         update={
             "target_database_url": "postgresql+asyncpg://inspector_ro@127.0.0.1:1/sample_target"
@@ -261,14 +307,97 @@ async def test_execute_discovery_records_failed_run_when_target_unreachable(sett
             assert row["status"] == "failed"
             assert row["error_kind"] == "target_unavailable"
             assert row["finished_at"] is not None
+            events = await meta.fetch(
+                "SELECT event_type, payload FROM inspection.event "
+                "WHERE run_id = $1 ORDER BY id",
+                report.run_id,
+            )
+            assert [e["event_type"] for e in events] == [
+                "run/started",
+                "run/finished",
+            ]
+            assert json.loads(events[0]["payload"]) == {
+                "trigger_source": "manual",
+            }
+            assert json.loads(events[1]["payload"])["error_kind"] == "target_unavailable"
         finally:
             await meta.close()
+        assert "目标库连接失败" in caplog.text
+        assert "target_unavailable" in caplog.text
     finally:
         meta = await asyncpg.connect(to_asyncpg_dsn(settings.meta_database_url))
         try:
+            await meta.execute("DELETE FROM inspection.event WHERE run_id = $1", report.run_id)
             await meta.execute("DELETE FROM inspection.run WHERE id = $1", report.run_id)
         finally:
             await meta.close()
+
+
+async def test_reconcile_stale_runs_marks_failed_and_writes_event(settings, db_pair):
+    meta, _ = db_pair
+    stale_id = await meta.fetchval(
+        "INSERT INTO inspection.run (trigger_source, status) "
+        "VALUES ('manual', 'running') RETURNING id"
+    )
+
+    reconciled = await reconcile_stale_runs(meta)
+
+    assert stale_id in reconciled
+    row = await meta.fetchrow(
+        "SELECT status, error_kind, error_detail, finished_at "
+        "FROM inspection.run WHERE id = $1",
+        stale_id,
+    )
+    assert row["status"] == "failed"
+    assert row["error_kind"] == "process_restart"
+    assert row["error_detail"]
+    assert row["finished_at"] is not None
+    event_row = await meta.fetchrow(
+        "SELECT payload FROM inspection.event "
+        "WHERE run_id = $1 AND event_type = 'run/finished'",
+        stale_id,
+    )
+    assert event_row is not None
+    payload = json.loads(event_row["payload"])
+    assert payload["status"] == "failed"
+    assert payload["error_kind"] == "process_restart"
+    assert payload["candidate_count"] == 0
+
+
+async def test_execute_discovery_reconciles_stale_run_on_start(settings):
+    meta = await asyncpg.connect(to_asyncpg_dsn(settings.meta_database_url))
+    stale_id = await meta.fetchval(
+        "INSERT INTO inspection.run (trigger_source, status) "
+        "VALUES ('manual', 'running') RETURNING id"
+    )
+    report = None
+    try:
+        bad = settings.model_copy(
+            update={
+                "target_database_url": "postgresql+asyncpg://inspector_ro@127.0.0.1:1/sample_target"
+            }
+        )
+        report = await execute_discovery(bad)
+
+        row = await meta.fetchrow(
+            "SELECT status, error_kind FROM inspection.run WHERE id = $1", stale_id
+        )
+        assert row["status"] == "failed"
+        assert row["error_kind"] == "process_restart"
+        event_row = await meta.fetchrow(
+            "SELECT payload FROM inspection.event "
+            "WHERE run_id = $1 AND event_type = 'run/finished'",
+            stale_id,
+        )
+        assert json.loads(event_row["payload"])["error_kind"] == "process_restart"
+        assert report.run_id != stale_id
+        assert report.error_kind == "target_unavailable"
+    finally:
+        run_ids = [rid for rid in (stale_id, report.run_id if report else None) if rid]
+        for rid in run_ids:
+            await meta.execute("DELETE FROM inspection.event WHERE run_id = $1", rid)
+            await meta.execute("DELETE FROM inspection.run WHERE id = $1", rid)
+        await meta.close()
 
 
 async def test_already_optimal_and_no_room_exclude_cards(settings, tmp_path, db_pair):
@@ -315,6 +444,24 @@ async def test_already_optimal_and_no_room_exclude_cards(settings, tmp_path, db_
         == 0
     )
 
+    for row, verdict, reason in (
+        (optimal, "already_optimal", "matches_shape_a"),
+        (no_room, "no_room", "matches_shape_b"),
+    ):
+        event_row = await meta.fetchrow(
+            "SELECT payload FROM inspection.event "
+            "WHERE run_id = $1 AND card_id = $2 AND event_type = 'card/excluded'",
+            report.run_id,
+            row["card_id"],
+        )
+        assert event_row is not None
+        assert json.loads(event_row["payload"]) == {
+            "from_status": None,
+            "to_status": "excluded",
+            "screen_verdict": verdict,
+            "screen_reason": reason,
+        }
+
 
 async def test_low_reuse_marks_card_needs_human_without_task(settings, tmp_path, db_pair):
     meta, target = db_pair
@@ -349,6 +496,19 @@ async def test_low_reuse_marks_card_needs_human_without_task(settings, tmp_path,
         )
         == 0
     )
+    event_row = await meta.fetchrow(
+        "SELECT payload FROM inspection.event "
+        "WHERE run_id = $1 AND card_id = $2 AND event_type = 'card/needs_human'",
+        report.run_id,
+        row["card_id"],
+    )
+    assert event_row is not None
+    assert json.loads(event_row["payload"]) == {
+        "from_status": None,
+        "to_status": "needs_human",
+        "screen_verdict": "not_applicable",
+        "screen_reason": "low_reuse",
+    }
 
 
 async def test_cannot_screen_when_explain_permission_denied(
@@ -390,6 +550,19 @@ async def test_cannot_screen_when_explain_permission_denied(
         )
 
     assert card_statuses == ["pending", "pending", "needs_human"]
+
+    needs_human_events = await meta.fetch(
+        "SELECT payload FROM inspection.event "
+        "WHERE card_id = $1 AND event_type = 'card/needs_human'",
+        card_id,
+    )
+    assert len(needs_human_events) == 1, "只在状态变成 needs_human 时写一次事件"
+    assert json.loads(needs_human_events[0]["payload"]) == {
+        "from_status": "pending",
+        "to_status": "needs_human",
+        "screen_verdict": "cannot_screen",
+        "screen_reason": "no_plan",
+    }
 
     evidence_rows = await meta.fetch(
         "SELECT status, error, payload, raw_hash, input FROM inspection.evidence "
@@ -611,12 +784,26 @@ async def test_schema_change_invalidates_only_non_terminal_old_tasks(
     snapshot2 = await _card_snapshot(meta, second.run_id, qid)
     assert snapshot2["screen_verdict"] == "has_room"
 
+    invalidated_events = await meta.fetch(
+        "SELECT task_id, payload FROM inspection.event "
+        "WHERE run_id = $1 AND card_id = $2 AND event_type = 'task/invalidated'",
+        second.run_id,
+        card_id,
+    )
+    assert [e["task_id"] for e in invalidated_events] == [old_task["id"]]
+    assert json.loads(invalidated_events[0]["payload"]) == {
+        "reason": "schema_changed",
+        "old_schema_version": "old-schema",
+        "new_schema_version": card_row["schema_version"],
+    }
+
 
 async def test_one_candidate_failure_leaves_run_partial_failed(
-    settings, tmp_path, db_pair, monkeypatch
+    settings, tmp_path, db_pair, monkeypatch, caplog
 ):
     import app.service.discovery as discovery_module
 
+    caplog.set_level(logging.ERROR)
     meta, target = db_pair
     await _run_postgres_queries(
         settings, "SELECT id, name FROM products WHERE name = 'fail_marker'", 20
@@ -681,3 +868,75 @@ async def test_one_candidate_failure_leaves_run_partial_failed(
     )
     assert ok_task is not None and ok_task["retry_no"] == 0
     assert json.loads(ok_task["config"]) == load_global_config()
+
+    finished_event = await meta.fetchrow(
+        "SELECT payload FROM inspection.event WHERE run_id = $1 "
+        "AND event_type = 'run/finished'",
+        report.run_id,
+    )
+    finished_payload = json.loads(finished_event["payload"])
+    assert finished_payload["status"] == "partial_failed"
+    assert finished_payload["error_kind"] == "candidate_failed"
+    assert finished_payload["failed_count"] == 1
+    assert "boom" in finished_payload["error_detail"]
+
+    assert f"queryid={fail_qid}" in caplog.text
+    assert "RuntimeError: boom" in caplog.text, "运维日志应带 traceback"
+
+
+async def test_validation_issues_are_written_to_ops_log(
+    settings, tmp_path, db_pair, monkeypatch, caplog
+):
+    import app.service.discovery as discovery_module
+
+    caplog.set_level(logging.WARNING)
+    meta, target = db_pair
+    now = datetime.now(timezone.utc)
+    issue = ValidationIssue(
+        level="row",
+        code="query_empty",
+        field="query",
+        queryid=123,
+        detail="query is empty",
+    )
+
+    async def fake_fetch_target_stats(conn, *, now=None):
+        return TargetStatsSnapshot(
+            stats=(),
+            stats_reset=now,
+            platform_userid=1,
+            issues=(issue,),
+        )
+
+    monkeypatch.setattr(discovery_module, "fetch_target_stats", fake_fetch_target_stats)
+
+    report = await run_discovery(
+        meta,
+        target,
+        target_database_url=settings.target_database_url,
+        target_log_dir=tmp_path,
+        now=now,
+    )
+
+    assert report.status == "completed"
+    assert "校验" in caplog.text
+    assert "query_empty" in caplog.text
+    assert "queryid=123" in caplog.text
+
+    event_row = await meta.fetchrow(
+        "SELECT payload FROM inspection.event "
+        "WHERE run_id = $1 AND event_type = 'run/validation_issues'",
+        report.run_id,
+    )
+    assert event_row is not None
+    assert json.loads(event_row["payload"]) == {
+        "issues": [
+            {
+                "level": "row",
+                "code": "query_empty",
+                "field": "query",
+                "queryid": 123,
+                "detail": "query is empty",
+            }
+        ]
+    }

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -49,10 +50,12 @@ from app.infra.discovery_store import (
     fetch_latest_task,
     fetch_recent_screen_verdicts,
     finish_run,
+    insert_event,
     insert_evidence,
     insert_snapshot,
     insert_task,
     invalidate_old_tasks,
+    reconcile_stale_runs,
     release_run_lock,
     try_acquire_run_lock,
     update_card_latest,
@@ -73,6 +76,9 @@ from app.infra.target_stats import (
 
 class DiscoveryAlreadyRunningError(Exception):
     """全局 advisory lock 被占用：已有巡检在跑。"""
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +217,44 @@ async def _screen_candidate(
     return screen_result, evidence
 
 
+async def _finish_run_with_event(
+    meta_conn: asyncpg.Connection,
+    run_id: int,
+    *,
+    status: str,
+    error_kind: str | None = None,
+    error_detail: str | None = None,
+    note: str | None = None,
+    candidate_count: int = 0,
+    snapshot_count: int = 0,
+    task_count: int = 0,
+    failed_count: int = 0,
+) -> None:
+    """改 run 状态并同事务追加 run/finished 事件。"""
+    await finish_run(
+        meta_conn,
+        run_id,
+        status=status,
+        error_kind=error_kind,
+        error_detail=error_detail,
+        note=note,
+    )
+    await insert_event(
+        meta_conn,
+        event_type="run/finished",
+        run_id=run_id,
+        payload={
+            "status": status,
+            "error_kind": error_kind,
+            "error_detail": error_detail,
+            "candidate_count": candidate_count,
+            "snapshot_count": snapshot_count,
+            "task_count": task_count,
+            "failed_count": failed_count,
+        },
+    )
+
+
 async def _process_candidate(
     meta_conn: asyncpg.Connection,
     target_conn: asyncpg.Connection,
@@ -231,9 +275,22 @@ async def _process_candidate(
 
     card_state = await fetch_card(meta_conn, db_name, stat.queryid)
     if card_state is not None and card_state.schema_version != schema_version:
-        await invalidate_old_tasks(
+        invalidated_ids = await invalidate_old_tasks(
             meta_conn, card_state.id, old_schema_version=card_state.schema_version
         )
+        for invalidated_id in invalidated_ids:
+            await insert_event(
+                meta_conn,
+                event_type="task/invalidated",
+                run_id=run_id,
+                card_id=card_state.id,
+                task_id=invalidated_id,
+                payload={
+                    "reason": "schema_changed",
+                    "old_schema_version": card_state.schema_version,
+                    "new_schema_version": schema_version,
+                },
+            )
     latest_task = None
     prior_cannot_screen_streak = 0
     if card_state is not None:
@@ -312,6 +369,34 @@ async def _process_candidate(
             retry_no=outcome.task_retry_no,
             config=config,
         )
+        await insert_event(
+            meta_conn,
+            event_type="task/created",
+            run_id=run_id,
+            card_id=card_id,
+            task_id=task_id,
+            payload={
+                "schema_version": schema_version,
+                "retry_no": outcome.task_retry_no,
+            },
+        )
+    previous_status = card_state.status if card_state is not None else None
+    if outcome.card_status != previous_status and outcome.card_status in (
+        "excluded",
+        "needs_human",
+    ):
+        await insert_event(
+            meta_conn,
+            event_type=f"card/{outcome.card_status}",
+            run_id=run_id,
+            card_id=card_id,
+            payload={
+                "from_status": previous_status,
+                "to_status": outcome.card_status,
+                "screen_verdict": outcome.snapshot.screen_verdict,
+                "screen_reason": outcome.snapshot.screen_reason,
+            },
+        )
     await update_card_latest(meta_conn, card_id, snapshot_id=snapshot_id, task_id=task_id)
     return outcome.create_task
 
@@ -333,6 +418,12 @@ async def run_discovery(
         dict(frozen_config) if frozen_config is not None else load_global_config()
     )
     run_id = await create_run(meta_conn, trigger_source=trigger_source)
+    await insert_event(
+        meta_conn,
+        event_type="run/started",
+        run_id=run_id,
+        payload={"trigger_source": trigger_source},
+    )
 
     try:
         stats_snapshot = await fetch_target_stats(target_conn, now=current_time)
@@ -343,7 +434,13 @@ async def run_discovery(
             else "target_read_error"
         )
         error_detail = str(exc)
-        await finish_run(
+        logger.error(
+            "目标库读取失败 run#%s error_kind=%s: %s",
+            run_id,
+            error_kind,
+            error_detail,
+        )
+        await _finish_run_with_event(
             meta_conn,
             run_id,
             status="failed",
@@ -361,6 +458,36 @@ async def run_discovery(
         server_version = await target_conn.fetchval("SHOW server_version")
     except asyncpg.PostgresError:
         server_version = None
+
+    if stats_snapshot.issues:
+        await insert_event(
+            meta_conn,
+            event_type="run/validation_issues",
+            run_id=run_id,
+            payload={
+                "issues": [
+                    {
+                        "level": issue.level,
+                        "code": issue.code,
+                        "field": issue.field,
+                        "queryid": issue.queryid,
+                        "detail": issue.detail,
+                    }
+                    for issue in stats_snapshot.issues
+                ]
+            },
+        )
+        issue_text = "; ".join(
+            f"{issue.level}/{issue.code} queryid={issue.queryid} "
+            f"field={issue.field} detail={issue.detail}"
+            for issue in stats_snapshot.issues
+        )
+        logger.warning(
+            "校验发现 %d 个行级问题 run#%s: %s",
+            len(stats_snapshot.issues),
+            run_id,
+            issue_text,
+        )
 
     aggregated = aggregate_by_queryid(
         stats_snapshot.stats, platform_userid=stats_snapshot.platform_userid
@@ -382,12 +509,19 @@ async def run_discovery(
     except OSError as exc:
         error_kind = "log_read_error"
         error_detail = str(exc)
-        await finish_run(
+        logger.error(
+            "日志目录读取失败 run#%s: %s",
+            run_id,
+            error_detail,
+            exc_info=True,
+        )
+        await _finish_run_with_event(
             meta_conn,
             run_id,
             status="failed",
             error_kind=error_kind,
             error_detail=error_detail,
+            candidate_count=len(candidates),
         )
         return DiscoveryReport(
             run_id=run_id,
@@ -422,6 +556,11 @@ async def run_discovery(
                     config=config,
                 )
         except Exception as exc:  # 单卡失败不影响其他候选
+            logger.exception(
+                "候选处理失败 run#%s queryid=%s",
+                run_id,
+                candidate.stat.queryid,
+            )
             failures.append(
                 f"queryid={candidate.stat.queryid}: {type(exc).__name__}: {exc}"
             )
@@ -445,13 +584,17 @@ async def run_discovery(
         f"candidates={len(candidates)} snapshots={snapshot_count} "
         f"tasks={task_count} failed={len(failures)}"
     )
-    await finish_run(
+    await _finish_run_with_event(
         meta_conn,
         run_id,
         status=status,
         error_kind=error_kind,
         error_detail=error_detail,
         note=note,
+        candidate_count=len(candidates),
+        snapshot_count=snapshot_count,
+        task_count=task_count,
+        failed_count=len(failures),
     )
     return DiscoveryReport(
         run_id=run_id,
@@ -479,21 +622,37 @@ async def execute_discovery(
         if not await try_acquire_run_lock(meta_conn):
             raise DiscoveryAlreadyRunningError("another discovery run is already in progress")
         try:
+            async with meta_conn.transaction():
+                reconciled = await reconcile_stale_runs(meta_conn)
+            if reconciled:
+                logger.warning(
+                    "启动对账：%d 个僵死 running run 收敛为 failed/process_restart: %s",
+                    len(reconciled),
+                    reconciled,
+                )
             try:
                 target_conn = await asyncpg.connect(
                     to_asyncpg_dsn(settings.target_database_url)
                 )
             except (asyncpg.PostgresError, OSError, TimeoutError):
-                run_id = await create_run(meta_conn, trigger_source=trigger_source)
                 error_kind = "target_unavailable"
                 error_detail = "failed to connect to target database"
-                await finish_run(
-                    meta_conn,
-                    run_id,
-                    status="failed",
-                    error_kind=error_kind,
-                    error_detail=error_detail,
-                )
+                logger.error("目标库连接失败 error_kind=%s: %s", error_kind, error_detail)
+                async with meta_conn.transaction():
+                    run_id = await create_run(meta_conn, trigger_source=trigger_source)
+                    await insert_event(
+                        meta_conn,
+                        event_type="run/started",
+                        run_id=run_id,
+                        payload={"trigger_source": trigger_source},
+                    )
+                    await _finish_run_with_event(
+                        meta_conn,
+                        run_id,
+                        status="failed",
+                        error_kind=error_kind,
+                        error_detail=error_detail,
+                    )
                 return DiscoveryReport(
                     run_id=run_id,
                     status="failed",
