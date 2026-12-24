@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # 平台运维日志目录（Python logging 按天文件；不配则用项目根目录下 logs/）
     log_dir: str | None = None
 
+    # DeepSeek API（OpenAI 兼容）：凭据与地址
+    deepseek_api_key: str | None = None
+    deepseek_api_url: str = "https://api.deepseek.com/v1"
+    deepseek_model: str = "deepseek-chat"
+
     @field_validator("meta_database_url", "target_database_url", "admin_database_url")
     @classmethod
     def _require_asyncpg_url(cls, value: str) -> str:

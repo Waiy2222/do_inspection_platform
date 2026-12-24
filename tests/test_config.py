@@ -72,6 +72,30 @@ def test_settings_target_log_dir_is_optional_and_read_from_env(monkeypatch):
     assert Settings(_env_file=None).target_log_dir == "C:/pgdata/log"
 
 
+def test_settings_deepseek_defaults_and_env(monkeypatch):
+    _set_urls(
+        monkeypatch,
+        meta=_ASYNC_PG + "db_inspection",
+        target=_ASYNC_PG + "sample_target",
+        admin=_ASYNC_PG + "postgres",
+    )
+    for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_API_URL", "DEEPSEEK_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings(_env_file=None)
+    assert settings.deepseek_api_key is None
+    assert settings.deepseek_api_url == "https://api.deepseek.com/v1"
+    assert settings.deepseek_model == "deepseek-chat"
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("DEEPSEEK_API_URL", "https://example.com/v1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-reasoner")
+    settings = Settings(_env_file=None)
+    assert settings.deepseek_api_key == "sk-test"
+    assert settings.deepseek_api_url == "https://example.com/v1"
+    assert settings.deepseek_model == "deepseek-reasoner"
+
+
 def test_global_task_config_has_design_defaults():
     from app.config import load_global_config
 

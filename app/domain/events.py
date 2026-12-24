@@ -15,6 +15,16 @@ class EventType(StrEnum):
     TASK_INVALIDATED = "task/invalidated"
     CARD_EXCLUDED = "card/excluded"
     CARD_NEEDS_HUMAN = "card/needs_human"
+    # 会话事件（携带 session_id + seq）
+    SESSION_STARTED = "session/started"
+    SESSION_FINISHED = "session/finished"
+    SESSION_PHASE_CHANGED = "session/phase_changed"
+    CONTEXT_BUILT = "context/built"
+    LLM_REQUEST = "llm/request"
+    LLM_RESPONSE = "llm/response"
+    TOOL_CALL = "tool/call"
+    TOOL_RESULT = "tool/result"
+    DIAGNOSIS_PRODUCED = "diagnosis/produced"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +91,85 @@ EVENT_SPECS: dict[str, EventSpec] = {
         allowed_payload_keys=frozenset(
             {"from_status", "to_status", "screen_verdict", "screen_reason"}
         ),
+    ),
+    EventType.SESSION_STARTED: EventSpec(
+        EventType.SESSION_STARTED,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset({"kind"}),
+        requires_seq=True,
+    ),
+    EventType.SESSION_FINISHED: EventSpec(
+        EventType.SESSION_FINISHED,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset({"status", "error_kind", "error_detail"}),
+        requires_seq=True,
+    ),
+    EventType.SESSION_PHASE_CHANGED: EventSpec(
+        EventType.SESSION_PHASE_CHANGED,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {"from_phase", "to_phase", "diagnosis_id", "context_start_seq"}
+        ),
+        requires_seq=True,
+    ),
+    EventType.CONTEXT_BUILT: EventSpec(
+        EventType.CONTEXT_BUILT,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {
+                "phase",
+                "prompt_version",
+                "tool_schema_hash",
+                "evidence_ids",
+                "message_count",
+            }
+        ),
+        requires_seq=True,
+    ),
+    EventType.LLM_REQUEST: EventSpec(
+        EventType.LLM_REQUEST,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {"phase", "model", "tool_names", "message_count"}
+        ),
+        requires_seq=True,
+    ),
+    EventType.LLM_RESPONSE: EventSpec(
+        EventType.LLM_RESPONSE,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {
+                "model",
+                "finish_reason",
+                "content",
+                "tool_calls",
+                "prompt_tokens",
+                "completion_tokens",
+            }
+        ),
+        requires_seq=True,
+    ),
+    EventType.TOOL_CALL: EventSpec(
+        EventType.TOOL_CALL,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {"tool_name", "arguments", "llm_tool_call_id"}
+        ),
+        requires_seq=True,
+    ),
+    EventType.TOOL_RESULT: EventSpec(
+        EventType.TOOL_RESULT,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset(
+            {"tool_name", "ok", "evidence_id", "error"}
+        ),
+        requires_seq=True,
+    ),
+    EventType.DIAGNOSIS_PRODUCED: EventSpec(
+        EventType.DIAGNOSIS_PRODUCED,
+        required_ids=("session_id",),
+        allowed_payload_keys=frozenset({"diagnosis_id", "diagnosis", "plan"}),
+        requires_seq=True,
     ),
 }
 

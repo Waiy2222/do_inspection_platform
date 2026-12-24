@@ -20,6 +20,15 @@ def test_all_current_event_types_are_registered():
         "task/invalidated",
         "card/excluded",
         "card/needs_human",
+        "session/started",
+        "session/finished",
+        "session/phase_changed",
+        "context/built",
+        "llm/request",
+        "llm/response",
+        "tool/call",
+        "tool/result",
+        "diagnosis/produced",
     }
     for event_type in EventType:
         assert event_type in EVENT_SPECS
