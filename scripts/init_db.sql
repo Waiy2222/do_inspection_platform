@@ -47,8 +47,14 @@ ALTER ROLE inspector_sandbox NOCREATEDB;
 -- ro 需要看到所有会话与语句的统计（而不只是自己执行的）
 GRANT pg_read_all_stats TO inspector_ro;
 
+-- admin 创建沙箱时要把 owner 设为 inspector_sandbox，需要是它的成员
+GRANT inspector_sandbox TO inspector_admin;
+
 -- 防手滑护栏：ro 的会话默认只读。真正的边界仍是“只授 SELECT、不授写权限”。
 ALTER ROLE inspector_ro SET default_transaction_read_only = on;
+
+-- 沙箱 benchmark 不污染 pg_stat_statements（该参数只有超级用户能改，按角色预设）
+ALTER ROLE inspector_sandbox SET pg_stat_statements.track = 'none';
 
 COMMENT ON ROLE inspector_app     IS '平台元数据库 db_inspection 的读写身份';
 COMMENT ON ROLE inspector_ro      IS '被巡检库的只读身份：采集与诊断工具使用';

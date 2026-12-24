@@ -28,16 +28,11 @@ from typing import Any
 
 import asyncpg
 
+from app.infra.pg_params import convert_text_values, fetch_type_names, unwrap_log_literal
 from app.infra.target_stats import to_asyncpg_dsn
 
 PLAN_SOURCE_ESTIMATED = "prod_estimated"
 PLAN_SOURCE_GENERIC = "prod_generic"
-
-_SQL_TYPE_NAMES = """
-SELECT oid, format_type(oid, NULL) AS name
-FROM pg_type
-WHERE oid = ANY($1::oid[])
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,41 +41,6 @@ class ExplainResult:
 
     plan: dict[str, Any] | None
     plan_source: str | None
-
-
-def _unwrap_log_literal(raw: str) -> str | None:
-    """日志里 Parameters 的文本形态 → PG 类型输入文本（NULL 用 None 表示）。"""
-    if raw == "NULL":
-        return None
-    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-        return raw[1:-1].replace("''", "'")
-    return raw
-
-
-async def _fetch_type_names(
-    conn: asyncpg.Connection, param_types: Sequence[asyncpg.Type]
-) -> list[str]:
-    if not param_types:
-        return []
-    rows = await conn.fetch(_SQL_TYPE_NAMES, [t.oid for t in param_types])
-    by_oid = {row["oid"]: row["name"] for row in rows}
-    return [by_oid[t.oid] for t in param_types]
-
-
-async def _convert_values(
-    conn: asyncpg.Connection,
-    type_names: Sequence[str],
-    texts: Sequence[str | None],
-) -> tuple[Any, ...]:
-    """借用 PG 的类型输入函数把文本转成对应类型的 Python 值，供 asyncpg 绑定。"""
-    if not type_names:
-        return ()
-    exprs = [
-        f"(${index}::text)::{type_name}"
-        for index, type_name in enumerate(type_names, start=1)
-    ]
-    row = await conn.fetchrow("SELECT " + ", ".join(exprs), *texts)
-    return tuple(row)
 
 
 def _parse_plan(raw_json: Any) -> dict[str, Any] | None:
@@ -126,12 +86,12 @@ async def explain_query(
             if set(raw_by_name) != expected:
                 return ExplainResult(plan=None, plan_source=None)
 
-            type_names = await _fetch_type_names(conn, param_types)
+            type_names = await fetch_type_names(conn, param_types)
             texts = [
-                _unwrap_log_literal(raw_by_name[f"${index}"])
+                unwrap_log_literal(raw_by_name[f"${index}"])
                 for index in range(1, len(param_types) + 1)
             ]
-            values = await _convert_values(conn, type_names, texts)
+            values = await convert_text_values(conn, type_names, texts)
             raw_json = await stmt.fetchval(*values)
     except asyncpg.PostgresError:
         return ExplainResult(plan=None, plan_source=None)
