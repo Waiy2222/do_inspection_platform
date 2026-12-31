@@ -28,11 +28,17 @@ from typing import Any
 
 import asyncpg
 
-from app.infra.pg_params import convert_text_values, fetch_type_names, unwrap_log_literal
+from app.infra.pg_params import (
+    convert_text_values,
+    fetch_type_names,
+    resolve_bound_values,
+    unwrap_log_literal,
+)
 from app.infra.target_stats import to_asyncpg_dsn
 
 PLAN_SOURCE_ESTIMATED = "prod_estimated"
 PLAN_SOURCE_GENERIC = "prod_generic"
+PLAN_SOURCE_SANDBOX_ANALYZE = "sandbox_analyze"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +106,23 @@ async def explain_query(
     if plan is None:
         return ExplainResult(plan=None, plan_source=None)
     return ExplainResult(plan=plan, plan_source=PLAN_SOURCE_ESTIMATED)
+
+
+async def explain_analyze(
+    conn: asyncpg.Connection,
+    sql: str,
+    *,
+    parameters: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
+    """在给定连接（沙箱）上执行 EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON)。
+
+    会真实执行查询；不吞异常（由调用方决定错误语义）。
+    """
+    explain_sql = f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {sql}"
+    stmt = await conn.prepare(explain_sql)
+    values = await resolve_bound_values(conn, stmt, parameters)
+    raw_json = await stmt.fetchval(*values)
+    return _parse_plan(raw_json)
 
 
 async def explain_generic_plan(dsn: str, sql: str) -> ExplainResult:

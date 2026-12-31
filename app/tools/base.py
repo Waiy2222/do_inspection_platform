@@ -35,6 +35,16 @@ class ToolContext:
     target_database_url: str | None = None
     default_schema: str = "public"
     server_version: str | None = None
+    # 阶段 2（沙箱优化）现场；阶段 1 保持默认值
+    session_id: int | None = None
+    sandbox_conn: asyncpg.Connection | None = None
+    # 当前沙箱里被测查询的 SQL（rewrite_sql 通过后会更新）
+    sandbox_query_sql: str | None = None
+    pass_threshold: float = 0.30
+    warmup: int = 3
+    samples: int = 20
+    max_rounds: int = 3
+    max_sandbox_changes: int = 3
 
 
 @dataclass

@@ -47,3 +47,32 @@ async def convert_text_values(
     ]
     row = await conn.fetchrow("SELECT " + ", ".join(exprs), *texts)
     return tuple(row)
+
+
+async def resolve_bound_values(
+    conn: asyncpg.Connection,
+    stmt: asyncpg.prepared_stmt.PreparedStatement,
+    parameters: Sequence[tuple[str, str]] | None,
+) -> tuple[Any, ...]:
+    """按 prepared statement 的参数类型，把日志原始参数文本转成可绑定值。"""
+    param_types = stmt.get_parameters()
+    if parameters is None:
+        if param_types:
+            raise ValueError(f"SQL 有 {len(param_types)} 个占位符但没有提供参数")
+        return ()
+    raw_by_name: dict[str, str] = {}
+    for name, raw in parameters:
+        if not (name.startswith("$") and name[1:].isdigit()):
+            raise ValueError(f"参数名不合法：{name!r}")
+        raw_by_name[name] = raw
+    expected = {f"${index}" for index in range(1, len(param_types) + 1)}
+    if set(raw_by_name) != expected:
+        raise ValueError(
+            f"参数与 SQL 占位符不匹配：期望 {sorted(expected)}，实际 {sorted(raw_by_name)}"
+        )
+    type_names = await fetch_type_names(conn, param_types)
+    texts = [
+        unwrap_log_literal(raw_by_name[f"${index}"])
+        for index in range(1, len(param_types) + 1)
+    ]
+    return await convert_text_values(conn, type_names, texts)

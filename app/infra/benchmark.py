@@ -12,13 +12,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
 
 import asyncpg
 
 from app.domain.benchmark_stats import DurationSummary, summarize_durations
 from app.domain.result_hash import DEFAULT_MAX_HASH_ROWS, result_set_hash
-from app.infra.pg_params import convert_text_values, fetch_type_names, unwrap_log_literal
+from app.infra.pg_params import resolve_bound_values
 
 BENCHMARK_APPLICATION_NAME = "inspector_sandbox"
 
@@ -34,34 +33,6 @@ class BenchmarkSummary:
     min_ms: float
     max_ms: float
     mean_ms: float
-
-
-async def _resolve_values(
-    conn: asyncpg.Connection,
-    stmt: asyncpg.prepared_stmt.PreparedStatement,
-    parameters: Sequence[tuple[str, str]] | None,
-) -> tuple[Any, ...]:
-    param_types = stmt.get_parameters()
-    if parameters is None:
-        if param_types:
-            raise ValueError(f"SQL 有 {len(param_types)} 个占位符但没有提供参数")
-        return ()
-    raw_by_name: dict[str, str] = {}
-    for name, raw in parameters:
-        if not (name.startswith("$") and name[1:].isdigit()):
-            raise ValueError(f"参数名不合法：{name!r}")
-        raw_by_name[name] = raw
-    expected = {f"${index}" for index in range(1, len(param_types) + 1)}
-    if set(raw_by_name) != expected:
-        raise ValueError(
-            f"参数与 SQL 占位符不匹配：期望 {sorted(expected)}，实际 {sorted(raw_by_name)}"
-        )
-    type_names = await fetch_type_names(conn, param_types)
-    texts = [
-        unwrap_log_literal(raw_by_name[f"${index}"])
-        for index in range(1, len(param_types) + 1)
-    ]
-    return await convert_text_values(conn, type_names, texts)
 
 
 async def run_benchmark(
@@ -85,7 +56,7 @@ async def run_benchmark(
     await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
 
     stmt = await conn.prepare(sql)
-    values = await _resolve_values(conn, stmt, parameters)
+    values = await resolve_bound_values(conn, stmt, parameters)
 
     for _ in range(warmup):
         await stmt.fetch(*values)
